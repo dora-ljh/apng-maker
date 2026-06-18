@@ -1,0 +1,9 @@
+@import 'tailwindcss';
+
+/* 强制深色：把 dark 变体改为基于 .dark 选择器（而非系统偏好），
+   并在 index.html 给 <html> 加 dark 类，使所有 dark: 样式恒生效。 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+html {
+  color-scheme: dark;
+}
