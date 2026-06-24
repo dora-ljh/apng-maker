@@ -1,4 +1,14 @@
 import UPNG from 'upng-js';
+import {
+  Output,
+  WebMOutputFormat,
+  BufferTarget,
+  CanvasSource,
+  QUALITY_LOW,
+  QUALITY_MEDIUM,
+  QUALITY_HIGH,
+  type Quality,
+} from 'mediabunny';
 
 // ---------- 类型 ----------
 export interface Frame {
@@ -8,16 +18,26 @@ export interface Frame {
   url: string;
 }
 
+// 输出格式
+export type OutputFormat = 'apng' | 'webm';
+// WebM 画质档位
+export type WebmQuality = 'low' | 'medium' | 'high';
+
 export interface EncodeSettings {
+  format: OutputFormat; // 输出格式
   width: number;
   height: number;
   delay: number; // 每帧延迟（毫秒）
-  loop: number; // 循环次数，0 = 无限
-  lossy: boolean; // 是否有损压缩
-  colors: number; // 有损时允许的颜色数 2~256
+  loop: number; // 循环次数，0 = 无限（仅 APNG）
+  lossy: boolean; // 是否有损压缩（仅 APNG）
+  colors: number; // 有损时允许的颜色数 2~256（仅 APNG）
+  quality: WebmQuality; // WebM 画质（仅 WebM）
+  transparent: boolean; // 是否保留透明通道（仅 WebM，VP9 alpha）
+  bgColor: string; // 不保留透明时的填充背景色（仅 WebM）
 }
 
 export interface EncodeResult {
+  format: OutputFormat;
   blob: Blob;
   url: string;
   size: number;
@@ -85,9 +105,9 @@ function patchLoopCount(buffer: ArrayBuffer, loop: number): ArrayBuffer {
   return buffer; // 单帧 PNG 不含 acTL，原样返回
 }
 
-// ---------- 合成 APNG ----------
-export function encodeApng(frames: Frame[], settings: EncodeSettings): EncodeResult {
-  const { width, height, delay, loop, lossy, colors } = settings;
+// ---------- 校验 + 创建 canvas（APNG / WebM 共用）----------
+function createCanvas(frames: Frame[], settings: EncodeSettings) {
+  const { width, height, delay } = settings;
   if (!frames.length) throw new Error('请先添加图片');
   if (!(width > 0 && height > 0)) throw new Error('请填写有效的输出尺寸');
   if (!(delay > 0)) throw new Error('请填写有效的帧延迟');
@@ -97,11 +117,34 @@ export function encodeApng(frames: Frame[], settings: EncodeSettings): EncodeRes
   canvas.height = height;
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('无法创建 canvas 上下文');
+  return { canvas, ctx };
+}
+
+// ---------- 把单帧画到 canvas（完成缩放）----------
+// 不传 bgColor（APNG）保留透明；传 bgColor（WebM）先填背景再绘制。
+function drawFrame(
+  ctx: CanvasRenderingContext2D,
+  frame: Frame,
+  width: number,
+  height: number,
+  bgColor?: string,
+) {
+  ctx.clearRect(0, 0, width, height);
+  if (bgColor) {
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.drawImage(frame.img, 0, 0, width, height);
+}
+
+// ---------- 合成 APNG ----------
+export function encodeApng(frames: Frame[], settings: EncodeSettings): EncodeResult {
+  const { width, height, delay, loop, lossy, colors } = settings;
+  const { ctx } = createCanvas(frames, settings);
 
   // 逐帧画到 canvas 完成缩放，取出 RGBA 像素
   const buffers = frames.map((f) => {
-    ctx.clearRect(0, 0, width, height);
-    ctx.drawImage(f.img, 0, 0, width, height);
+    drawFrame(ctx, f, width, height); // 不填背景，保留透明
     return ctx.getImageData(0, 0, width, height).data.buffer;
   });
 
@@ -113,6 +156,7 @@ export function encodeApng(frames: Frame[], settings: EncodeSettings): EncodeRes
 
   const blob = new Blob([apng], { type: 'image/png' });
   return {
+    format: 'apng',
     blob,
     url: URL.createObjectURL(blob),
     size: blob.size,
@@ -120,6 +164,79 @@ export function encodeApng(frames: Frame[], settings: EncodeSettings): EncodeRes
     height,
     frameCount: frames.length,
   };
+}
+
+// ---------- WebM 画质档位 → Mediabunny 码率常量 ----------
+const QUALITY_MAP: Record<WebmQuality, Quality> = {
+  low: QUALITY_LOW,
+  medium: QUALITY_MEDIUM,
+  high: QUALITY_HIGH,
+};
+
+// ---------- 合成 WebM（VP9 + 浏览器原生 WebCodecs）----------
+export async function encodeWebm(
+  frames: Frame[],
+  settings: EncodeSettings,
+): Promise<EncodeResult> {
+  const { width, height, delay, quality, transparent, bgColor } = settings;
+
+  if (typeof VideoEncoder === 'undefined') {
+    throw new Error(
+      '当前浏览器不支持 WebM 编码（需要 WebCodecs，请使用较新的 Chrome / Edge / Firefox / Safari）',
+    );
+  }
+
+  const { canvas, ctx } = createCanvas(frames, settings);
+
+  // 保留透明：用 VP9 的 alpha 通道（alpha 数据存入 WebM 的 BlockAdditional）。
+  // 注意：部分桌面播放器对透明 WebM 支持有限，可能把透明区域显示成黑底。
+  const output = new Output({ format: new WebMOutputFormat(), target: new BufferTarget() });
+  const source = new CanvasSource(canvas, {
+    codec: 'vp9',
+    bitrate: QUALITY_MAP[quality],
+    alpha: transparent ? 'keep' : 'discard',
+  });
+
+  // 帧率精确换算：不取整，时长严格取倒数，时间戳用索引乘以时长避免浮点累加漂移。
+  const frameRate = 1000 / delay;
+  const dur = 1 / frameRate;
+
+  try {
+    output.addVideoTrack(source, { frameRate });
+    await output.start();
+    for (let i = 0; i < frames.length; i++) {
+      // 透明模式不填背景（保留 alpha）；否则用 bgColor 填充
+      drawFrame(ctx, frames[i], width, height, transparent ? undefined : bgColor);
+      await source.add(i * dur, dur); // 再捕获当前 canvas 内容（await 尊重背压）
+    }
+    await output.finalize();
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `WebM 编码失败：当前「输出尺寸 ${width}×${height} + 帧延迟 ${delay}ms（≈${Math.round(
+        frameRate,
+      )}fps）」可能超出了浏览器视频编码器的能力。请尝试调大帧延迟（降低帧率）或调小输出尺寸后重试。（底层信息：${detail}）`,
+    );
+  }
+
+  const buffer = output.target.buffer;
+  if (!buffer) throw new Error('WebM 编码失败：未生成有效数据');
+  const blob = new Blob([buffer], { type: 'video/webm' });
+  return {
+    format: 'webm',
+    blob,
+    url: URL.createObjectURL(blob),
+    size: blob.size,
+    width,
+    height,
+    frameCount: frames.length,
+  };
+}
+
+// ---------- 统一分发入口 ----------
+export async function encode(frames: Frame[], settings: EncodeSettings): Promise<EncodeResult> {
+  if (settings.format === 'webm') return encodeWebm(frames, settings);
+  return encodeApng(frames, settings);
 }
 
 // ---------- 体积格式化 ----------

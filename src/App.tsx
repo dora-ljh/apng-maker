@@ -5,7 +5,7 @@ import Controls from './components/Controls';
 import {
   loadImage,
   naturalSort,
-  encodeApng,
+  encode,
   formatSize,
   type Frame,
   type EncodeSettings,
@@ -13,12 +13,16 @@ import {
 } from './encode';
 
 const DEFAULT_SETTINGS: EncodeSettings = {
+  format: 'apng',
   width: 0,
   height: 0,
   delay: 100,
   loop: 0,
   lossy: false,
   colors: 256,
+  quality: 'high',
+  transparent: true,
+  bgColor: '#ffffff',
 };
 
 export default function App() {
@@ -73,9 +77,9 @@ export default function App() {
     setError(null);
     setBusy(true);
     // 让“正在合成”状态先渲染，避免大图时界面无反馈
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
-        const res = encodeApng(frames, settings);
+        const res = await encode(frames, settings);
         if (resultUrl.current) URL.revokeObjectURL(resultUrl.current);
         resultUrl.current = res.url;
         setResult(res);
@@ -87,15 +91,17 @@ export default function App() {
     }, 30);
   }, [frames, settings]);
 
+  const isWebm = result?.format === 'webm';
+
   return (
     <div className="min-h-screen bg-gradient-to-b from-slate-50 to-slate-100 dark:from-slate-950 dark:to-slate-900">
       <div className="mx-auto max-w-4xl px-4 py-10">
         <header className="mb-8 text-center">
           <h1 className="text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            🎞️ APNG 合成工具
+            🎞️ 序列图片合成工具
           </h1>
           <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
-            把序列图片合成为动画 APNG，全部在浏览器本地完成，图片不会上传到任何服务器。
+            把序列图片合成为动画 APNG 或 WebM 视频，全部在浏览器本地完成，图片不会上传到任何服务器。
           </p>
         </header>
 
@@ -123,7 +129,19 @@ export default function App() {
                       'repeating-conic-gradient(#e2e8f0 0% 25%, #f8fafc 0% 50%) 50% / 20px 20px',
                   }}
                 >
-                  <img src={result.url} alt="APNG 预览" className="mx-auto max-w-full rounded" />
+                  {isWebm ? (
+                    <video
+                      src={result.url}
+                      autoPlay
+                      loop
+                      muted
+                      controls
+                      playsInline
+                      className="mx-auto max-w-full rounded"
+                    />
+                  ) : (
+                    <img src={result.url} alt="APNG 预览" className="mx-auto max-w-full rounded" />
+                  )}
                 </div>
                 <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
                   {result.width} × {result.height} · {result.frameCount} 帧 ·{' '}
@@ -131,10 +149,10 @@ export default function App() {
                 </p>
                 <a
                   href={result.url}
-                  download="animation.png"
+                  download={isWebm ? 'animation.webm' : 'animation.png'}
                   className="mt-3 inline-block rounded-lg bg-blue-600 px-5 py-2.5 font-semibold text-white transition-colors hover:bg-blue-500"
                 >
-                  下载 APNG
+                  {isWebm ? '下载 WebM' : '下载 APNG'}
                 </a>
               </div>
             )}
@@ -161,6 +179,15 @@ export default function App() {
             className="text-blue-600 dark:text-blue-400"
           >
             UPNG.js
+          </a>{' '}
+          与{' '}
+          <a
+            href="https://mediabunny.dev/"
+            target="_blank"
+            rel="noopener"
+            className="text-blue-600 dark:text-blue-400"
+          >
+            Mediabunny
           </a>{' '}
           构建 · 纯前端 · 无后端
         </footer>
